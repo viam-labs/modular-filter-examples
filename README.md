@@ -46,10 +46,8 @@ Color filter example:
           "attributes": {
             "capture_methods": [
               {
-                "method": "ReadImage",
-                "additional_params": {
-                  "mime_type": "image/jpeg"
-                },
+                "method": "GetImages",
+                "additional_params": {},
                 "capture_frequency_hz": 1
               }
             ]

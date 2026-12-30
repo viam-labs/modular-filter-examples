@@ -6,12 +6,11 @@ import (
 	"context"
 	"fmt"
 	"math"
-
-	"github.com/edaniels/golog"
-	"github.com/pkg/errors"
+	"sync"
 
 	"go.viam.com/rdk/components/sensor"
 	"go.viam.com/rdk/data"
+	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/resource"
 )
 
@@ -22,65 +21,58 @@ var Model = resource.NewModel("example", "sensor", "sensorfilter")
 var threshold = 0.1
 
 func init() {
-	resource.RegisterComponent(sensor.API, Model, resource.Registration[sensor.Sensor, *Config]{
-		Constructor: newSensor,
-	})
+	resource.RegisterComponent(sensor.API, Model,
+		resource.Registration[sensor.Sensor, Config]{
+			Constructor: newSensor,
+		},
+	)
 }
 
-func newSensor(ctx context.Context, deps resource.Dependencies, conf resource.Config, logger golog.Logger) (sensor.Sensor, error) {
-	s := &filterSensor{
-		Named:  conf.ResourceName().AsNamed(),
-		logger: logger,
-	}
-	if err := s.Reconfigure(ctx, deps, conf); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-// Config contains the name to the underlying sensor.
+// Config contains the name of the underlying sensor.
 type Config struct {
 	ActualSensor string `json:"actual_sensor"`
 }
 
-// Validate validates the config and returns implicit dependencies.
-func (cfg *Config) Validate(path string) ([]string, error) {
+// Validate checks the config and returns the underlying sensor as a required dependency.
+func (cfg Config) Validate(path string) ([]string, []string, error) {
 	if cfg.ActualSensor == "" {
-		return nil, fmt.Errorf(`expected "actual_sensor" attribute in %q`, path)
+		return nil, nil, fmt.Errorf(`expected "actual_sensor" attribute in %q`, path)
 	}
-
-	return []string{cfg.ActualSensor}, nil
+	return []string{cfg.ActualSensor}, nil, nil
 }
 
-// A filterSensor wraps the underlying sensor `actualSensor` and only keeps the data captured on the actual sensor if the current reading
-// is significantly different from the previously captured reading.
+// filterSensor wraps the underlying sensor actualSensor and only keeps the data captured on the actual sensor if the
+// current reading is significantly different from the previously captured reading.
 type filterSensor struct {
+	resource.AlwaysRebuild
 	resource.Named
+
 	actualSensor sensor.Sensor
+	logger       logging.Logger
+
+	mu           sync.Mutex
 	prevReadings map[string]interface{}
-	logger       golog.Logger
 }
 
-// Reconfigure reconfigures the modular component with new settings.
-func (s *filterSensor) Reconfigure(ctx context.Context, deps resource.Dependencies, conf resource.Config) error {
-	sensorConfig, err := resource.NativeConfig[*Config](conf)
+func newSensor(ctx context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (sensor.Sensor, error) {
+	conf, err := resource.NativeConfig[Config](rawConf)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	s.actualSensor, err = sensor.FromDependencies(deps, sensorConfig.ActualSensor)
+	actualSensor, err := sensor.FromProvider(deps, conf.ActualSensor)
 	if err != nil {
-		return errors.Wrapf(err, "unable to get sensor %v for sensorfilter", sensorConfig.ActualSensor)
+		return nil, fmt.Errorf("unable to get sensor %v for sensorfilter: %w", conf.ActualSensor, err)
 	}
-	return nil
+
+	return &filterSensor{
+		Named:        rawConf.ResourceName().AsNamed(),
+		actualSensor: actualSensor,
+		logger:       logger,
+	}, nil
 }
 
-// DoCommand simply echoes whatever was sent.
-func (s *filterSensor) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
-	return cmd, nil
-}
-
-func delta(curr, prev map[string]interface{}, logger golog.Logger) float64 {
+func delta(curr, prev map[string]interface{}, logger logging.Logger) float64 {
 	currDist, ok := curr["distance"].(float64)
 	if !ok {
 		logger.Errorw("sensor's current distance reading is not of type float", "currReading", curr)
@@ -94,18 +86,20 @@ func delta(curr, prev map[string]interface{}, logger golog.Logger) float64 {
 	return math.Abs(currDist - prevDist)
 }
 
-// Readings returns data from the sensor.
+// Readings returns data from the underlying sensor, filtering out small changes when called by data management.
 func (s *filterSensor) Readings(ctx context.Context, extra map[string]interface{}) (map[string]interface{}, error) {
 	if extra[data.FromDMString] != true {
-		// If not data management collector, return underlying sensor contents without filtering.
+		// If not called by the data management service, return the underlying sensor's readings without filtering.
 		return s.actualSensor.Readings(ctx, extra)
 	}
 	readings, err := s.actualSensor.Readings(ctx, extra)
 	if err != nil {
-		return nil, errors.Wrap(err, "could not get next reading from sensor")
+		return nil, fmt.Errorf("could not get next reading from sensor: %w", err)
 	}
 
 	// Only return captured readings if they are significantly different from the previously stored readings.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.prevReadings == nil || delta(readings, s.prevReadings, s.logger) > threshold {
 		s.prevReadings = readings
 		return readings, nil
@@ -113,7 +107,12 @@ func (s *filterSensor) Readings(ctx context.Context, extra map[string]interface{
 	return nil, data.ErrNoCaptureToStore
 }
 
-// Close closes the underlying sensor.
+// DoCommand is not implemented.
+func (s *filterSensor) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	return nil, resource.ErrDoUnimplemented
+}
+
+// Close does nothing. The underlying sensor is managed by viam-server.
 func (s *filterSensor) Close(ctx context.Context) error {
-	return s.actualSensor.Close(ctx)
+	return nil
 }
